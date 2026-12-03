@@ -1,5 +1,5 @@
 substitutions:
-  version: "26.11.24.2"
+  version: "26.12.3.1"
 
   stable_manifest_base: "https://apolloautomation.github.io/CAST-1"
   beta_manifest_base: "https://github.com/ApolloAutomation/CAST-1/releases/download/beta-fw"
@@ -49,6 +49,17 @@ esphome:
     # Must run after ethernet setup (250)
     - priority: 200
       then:
+        # Cable link, which comes before an IP
+        - lambda: |-
+            esp_event_handler_register(
+                ETH_EVENT, ESP_EVENT_ANY_ID,
+                [](void *, esp_event_base_t, int32_t event, void *) {
+                  if (event == ETHERNET_EVENT_CONNECTED)
+                    id(ethernet_link) = true;
+                  else if (event == ETHERNET_EVENT_DISCONNECTED || event == ETHERNET_EVENT_STOP)
+                    id(ethernet_link) = false;
+                },
+                nullptr);
         - if:
             condition:
               lambda: "return id(ethernet_1).is_failed();"
@@ -89,8 +100,22 @@ esphome:
             then:
               - wait_until:
                   condition:
-                    ethernet.connected:
-                  timeout: 20s
+                    lambda: "return id(ethernet_1).is_connected() || id(ethernet_link);"
+                  timeout: 10s
+              # A switch port running STP can hold traffic ~30 s
+              - wait_until:
+                  condition:
+                    lambda: "return id(ethernet_1).is_connected() || !id(ethernet_link);"
+                  timeout: 60s
+              # No WiFi saved: wait longer instead of a hotspot reboot
+              - if:
+                  condition:
+                    lambda: "return !id(ethernet_1).is_connected() && id(ethernet_link) && !id(wifi_provisioned);"
+                  then:
+                    - wait_until:
+                        condition:
+                          lambda: "return id(ethernet_1).is_connected() || !id(ethernet_link);"
+                        timeout: 4min
               - if:
                   condition:
                     not:
@@ -145,9 +170,7 @@ ethernet:
   interrupt_pin: GPIO13
   reset_pin: GPIO21
   on_connect:
-    # Keep WiFi up alongside Ethernet so Home Assistant's connection to the
-    # WiFi address survives; release it only when WiFi has no network to offer
-    # or Ethernet Only is on
+    # WiFi stays only until Ethernet takes over
     - if:
         condition:
           wifi.enabled:
@@ -158,7 +181,13 @@ ethernet:
                   - wifi.ap_active:
                   - switch.is_on: ethernet_only_switch
               then:
-                - script.execute: wifi_release_radio
+                - if:
+                    condition:
+                      wifi.ap_active:
+                    then:
+                      - script.execute: wifi_release_radio
+                    else:
+                      - script.execute: ethernet_handover
               else:
                 # WiFi may still be associating at boot, so wait it out
                 # Ends early if the fallback AP starts
@@ -173,6 +202,7 @@ ethernet:
                       wifi.connected:
                     then:
                       - lambda: "id(ethernet_expected) = false;"
+                      - script.execute: ethernet_takeover
                     else:
                       # Leave WiFi alone if the cable vanished during the wait
                       - if:
@@ -191,7 +221,12 @@ ethernet:
     - component.update: network_connection
   on_disconnect:
     # Cable gone, so bring WiFi up to rejoin or open the provisioning hotspot
-    - lambda: "id(ethernet_expected) = false;"
+    - script.stop: ethernet_takeover
+    - script.stop: ethernet_takeover_check
+    - script.stop: ethernet_handover
+    - lambda: |-
+        id(ethernet_expected) = false;
+        id(ethernet_takeover_failed) = false;
     - wifi.enable:
     - component.update: network_connection
 
@@ -277,7 +312,23 @@ api:
   # Disable the no-client reboot: sendspin streams from Music Assistant over
   # its own connection, so a device with no API client is normal here
   reboot_timeout: 0s
+  # Dials Home Assistant back, so a new IP doesn't strand it
+  outgoing_connection:
+    delay: 10s
   encryption:
+  on_client_connected:
+    # Log viewers don't count
+    - wait_until:
+        condition:
+          api.connected:
+            state_subscription_only: true
+        timeout: 10s
+    - if:
+        condition:
+          api.connected:
+            state_subscription_only: true
+        then:
+          - lambda: "id(home_assistant_seen) = true;"
 
 globals:
   # Set after the one-time volume-0 unmute check on first boot
@@ -310,8 +361,20 @@ globals:
     type: bool
     restore_value: yes
     initial_value: 'false'
-  # True once WiFi has ever connected, which gates the WiFi recovery probe
+  # True once WiFi has ever connected
   - id: wifi_provisioned
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: ethernet_link
+    type: std::atomic<bool>
+  # HA never reached us over Ethernet; keep WiFi too
+  - id: ethernet_takeover_failed
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  # Music Assistant-only units skip the reachability check
+  - id: home_assistant_seen
     type: bool
     restore_value: yes
     initial_value: 'false'
@@ -432,7 +495,7 @@ switch:
     on_turn_off:
       - esp32_ble_tracker.stop_scan:
 
-  # Turns WiFi off while Ethernet is connected
+  # Keeps WiFi off on Ethernet even if Home Assistant can't follow
   - platform: template
     name: "Ethernet Only"
     id: ethernet_only_switch
@@ -443,24 +506,26 @@ switch:
     optimistic: true
     on_turn_on:
       - script.stop: wifi_recovery_probe
+      - script.stop: ethernet_takeover_check
+      - lambda: "id(ethernet_takeover_failed) = false;"
       - if:
           condition:
             and:
               - ethernet.connected:
               - wifi.enabled:
           then:
-            - script.execute: wifi_release_radio
+            - script.execute: ethernet_handover
     on_turn_off:
-      # Rejoin WiFi alongside Ethernet
+      # Back to automatic: WiFi returns if HA can't reach Ethernet
       - if:
           condition:
             and:
               - ethernet.connected:
               - not:
                   wifi.enabled:
-              - lambda: "return id(wifi_provisioned);"
+              - lambda: "return id(home_assistant_seen);"
           then:
-            - script.execute: wifi_recovery_probe
+            - script.execute: ethernet_takeover_check
 
 text_sensor:
   # Which path is carrying the device, for troubleshooting and HA notifications
@@ -751,9 +816,8 @@ media_player:
 
 
 
-# Retry a released WiFi while Ethernet is up, so an outage doesn't leave the
-# radio silent until the next cable pull
 interval:
+  # Rejoins WiFi when Home Assistant needs it
   - id: wifi_recovery_interval
     interval: 10min
     then:
@@ -765,6 +829,14 @@ interval:
                   wifi.enabled:
               - lambda: "return id(wifi_provisioned);"
               - switch.is_off: ethernet_only_switch
+              # Takeover failed, or HA lost us after a release
+              - or:
+                  - lambda: "return id(ethernet_takeover_failed);"
+                  - and:
+                      - lambda: "return id(home_assistant_seen);"
+                      - not:
+                          api.connected:
+                            state_subscription_only: true
           then:
             - script.execute: wifi_recovery_probe
 
@@ -798,6 +870,12 @@ script:
             wifi.connected:
           then:
             - lambda: "id(ethernet_expected) = false;"
+            # Try Ethernet again once idle
+            - if:
+                condition:
+                  lambda: "return !id(ethernet_takeover_failed);"
+                then:
+                  - script.execute: ethernet_takeover
           else:
             - if:
                 condition:
@@ -828,6 +906,78 @@ script:
                 }
                 id(espnow_component).disable();
                 id(espnow_component).enable();
+
+  # Moves everything to Ethernet once stable and idle
+  - id: ethernet_takeover
+    mode: restart
+    then:
+      - delay: 30s
+      - wait_until:
+          condition:
+            for:
+              time: 30s
+              condition:
+                lambda: |-
+                  const auto state = id(external_media_player).state;
+                  return state != media_player::MEDIA_PLAYER_STATE_PLAYING &&
+                         state != media_player::MEDIA_PLAYER_STATE_PAUSED &&
+                         state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING;
+      - if:
+          condition:
+            and:
+              - ethernet.connected:
+              - wifi.enabled:
+              - lambda: "return !id(ethernet_takeover_failed);"
+          then:
+            - script.execute: ethernet_handover
+            - if:
+                condition:
+                  and:
+                    - lambda: "return id(home_assistant_seen);"
+                    - switch.is_off: ethernet_only_switch
+                then:
+                  - script.execute: ethernet_takeover_check
+
+  # Home Assistant dials back in over Ethernet
+  - id: ethernet_handover
+    then:
+      - lambda: |-
+          for (auto &client : api::global_api_server->active_clients()) {
+            api::DisconnectRequest req;
+            (void) client->send_message(req);
+          }
+      - delay: 1s
+      - if:
+          condition:
+            ethernet.connected:
+          then:
+            - script.execute: wifi_release_radio
+
+  # Brings WiFi back if Home Assistant can't reach Ethernet
+  - id: ethernet_takeover_check
+    mode: restart
+    then:
+      - delay: 10s
+      - wait_until:
+          condition:
+            api.connected:
+              state_subscription_only: true
+          timeout: 5min
+      - if:
+          condition:
+            and:
+              - not:
+                  api.connected:
+                    state_subscription_only: true
+              - ethernet.connected:
+              - not:
+                  wifi.enabled:
+              - switch.is_off: ethernet_only_switch
+          then:
+            - lambda: |-
+                ESP_LOGW("network", "Home Assistant didn't reconnect over Ethernet; keeping WiFi on too");
+                id(ethernet_takeover_failed) = true;
+            - script.execute: wifi_recovery_probe
 
   - id: apply_ota_source
     then:

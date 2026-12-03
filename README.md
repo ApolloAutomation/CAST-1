@@ -11,17 +11,16 @@ Easily make your speakers smart and cast to multiple devices using Music Assista
 One firmware covers both WiFi and Ethernet — there is no need to pick a
 variant or reflash to switch:
 
-- **Ethernet plugged in:** traffic moves to Ethernet. If the device is also
-  joined to your WiFi, that connection stays up alongside, so Home Assistant
-  never loses the device when you plug or unplug the cable. If WiFi has no
-  network to join, it turns off entirely — the setup hotspot is never active
-  while Ethernet is connected.
+- **Ethernet plugged in:** Ethernet takes priority. Once the cable has
+  worked for 30 seconds and nothing is playing, WiFi turns off and Home
+  Assistant (2026.10 or newer) and Music Assistant reconnect over Ethernet.
+  If Home Assistant can't reach the device over Ethernet within 5 minutes
+  (for example, a separate VLAN), WiFi turns back on and both stay
+  connected. Unplug and replug the cable to try Ethernet-only again. To
+  change WiFi networks, unplug the cable first.
 - **Ethernet Only:** enable this switch on the device page (Configuration,
-  disabled by default) and turn it on to switch WiFi off whenever Ethernet
-  is connected, so the device is only reachable over the cable. WiFi comes
-  back if the cable is unplugged. If Home Assistant added the device by its
-  WiFi IP, it may show it as unavailable afterwards: restart Home Assistant
-  or change the device's host to its wired IP.
+  disabled by default) to turn WiFi off as soon as Ethernet connects and
+  keep it off, even if Home Assistant can't reconnect over Ethernet.
 - **No Ethernet:** WiFi works as usual. The device rejoins its saved
   network, or opens the "Apollo CAST 1 Hotspot" for setup if none is
   configured (Improv via Bluetooth or USB works too).
