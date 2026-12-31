@@ -1,5 +1,5 @@
 substitutions:
-  version: "26.11.24.2"
+  version: "26.12.31.3"
 
   stable_manifest_base: "https://apolloautomation.github.io/CAST-1"
   beta_manifest_base: "https://github.com/ApolloAutomation/CAST-1/releases/download/beta-fw"
@@ -16,8 +16,8 @@ esphome:
   friendly_name: Apollo CAST-1
   comment: Apollo CAST-1
   name_add_mac_suffix: true
-  # 24-bit Sendspin playback needs 2026.11
-  min_version: 2026.11.0
+  # Patched W5500 driver needs ESP-IDF 6
+  min_version: 2026.12.0
   includes:
     - <lwip/dns.h>
   platformio_options:
@@ -249,6 +249,12 @@ esp32:
   framework:
     type: esp-idf
     version: recommended
+    components:
+      # W5500 1.0.1 plus RX stall fix
+      - name: espressif/w5500
+        source: https://github.com/esphome-libs/esp-eth-drivers.git
+        ref: f820b7a1c6d2032af1307b838e70e13a0514b6a9
+        path: w5500
     sdkconfig_options:
       CONFIG_ESP32S3_DATA_CACHE_32KB: "y"
       CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
