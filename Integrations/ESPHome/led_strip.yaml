@@ -13,8 +13,8 @@ esphome:
     - priority: 600
       then:
         - lambda: |-
-            id(led_strip_output)->set_num_leds(
-                (uint16_t) clamp<float>(id(led_strip_count).state, 1.0f, ${led_strip_num_leds}));
+            id(led_strip_set_num_leds)->execute(
+                (int) clamp<float>(id(led_strip_count).state, 1.0f, ${led_strip_num_leds}));
         - script.execute: led_strip_blank_all
         - script.execute:
             id: led_strip_apply_color_order
@@ -518,6 +518,22 @@ button:
       - script.execute: led_strip_test
 
 script:
+  - id: led_strip_set_num_leds
+    parameters:
+      count: int
+    then:
+      - lambda: |-
+          auto *out = id(led_strip_output);
+          #if ESPHOME_VERSION_CODE >= VERSION_CODE(2027, 1, 0)
+          // ESPHome 2027.1 dropped the setters
+          struct Strip : light::BufferedAddressableLight {
+            using BufferedAddressableLight::num_leds_;
+          };
+          out->*(&Strip::num_leds_) = count;
+          #else
+          out->set_num_leds(count);
+          #endif
+
   - id: led_strip_apply_count
     mode: queued
     parameters:
@@ -526,11 +542,11 @@ script:
       - lambda: |-
           auto *out = id(led_strip_output);
           // Blank every pixel the buffers cover, so LEDs past a lowered count go dark
-          out->set_num_leds(${led_strip_num_leds});
+          id(led_strip_set_num_leds)->execute(${led_strip_num_leds});
           for (int32_t i = 0; i < out->size(); i++) (*out)[i] = Color::BLACK;
           out->write_state(id(led_strip));
           // Never past the buffers, even if a count was saved under a larger maximum
-          out->set_num_leds((uint16_t) clamp<int>(count, 1, ${led_strip_num_leds}));
+          id(led_strip_set_num_leds)->execute(clamp<int>(count, 1, ${led_strip_num_leds}));
           out->clear_effect_data();
           // Repaint the current color at the new length (effects repaint themselves)
           out->update_state(id(led_strip));
@@ -552,9 +568,18 @@ script:
       - lambda: |-
           // Each letter's position is that color's byte offset on the wire;
           // all options are 3-byte, so the allocated buffers still fit
-          id(led_strip_output)->set_channel_colors(light::ChannelColors{
+          const light::ChannelColors colors{
               (uint8_t) order.find('R'), (uint8_t) order.find('G'), (uint8_t) order.find('B'),
-              light::ChannelColors::NO_WHITE});
+              light::ChannelColors::NO_WHITE};
+          auto *out = id(led_strip_output);
+          #if ESPHOME_VERSION_CODE >= VERSION_CODE(2027, 1, 0)
+          struct Strip : light::BufferedAddressableLight {
+            using BufferedAddressableLight::internal_accessor_;
+          };
+          (out->*(&Strip::internal_accessor_)).channel_colors = colors;
+          #else
+          out->set_channel_colors(colors);
+          #endif
           id(led_strip_output)->update_state(id(led_strip));
 
   - id: led_strip_apply_chipset
@@ -597,10 +622,10 @@ script:
           // during a reboot or an earlier, longer count
           auto *out = id(led_strip_output);
           const uint16_t count = out->size();
-          out->set_num_leds(${led_strip_num_leds});
+          id(led_strip_set_num_leds)->execute(${led_strip_num_leds});
           for (int32_t i = 0; i < out->size(); i++) (*out)[i] = Color::BLACK;
           out->write_state(id(led_strip));
-          out->set_num_leds(count);
+          id(led_strip_set_num_leds)->execute(count);
 
   - id: led_strip_music_start
     then:
